@@ -4,9 +4,9 @@ A colorful 2D cartoon fitness RPG where real push-up workouts power your in-game
 
 ## Play
 
-Once GitHub Pages is enabled, play RepQuest here:
+**[Play RepQuest](https://bajecsa-prog.github.io/RepQuest/)**
 
-https://bajecsa-prog.github.io/RepQuest/
+GitHub Pages is configured to publish the game from the `main` branch. The first deployment can take a few minutes to appear.
 
 ## Features
 
