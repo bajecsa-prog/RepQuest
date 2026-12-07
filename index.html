@@ -588,10 +588,10 @@ h2{color:#f4f7ff;font-size:27px;letter-spacing:.2px}
     <!-- LEADERBOARD -->
     <section class="screen" id="s-leader" hidden>
       <h2>Leaderboard</h2>
-      <p class="sub">Practice league against bots. Online rankings come in Phase 5.</p>
+      <p class="sub">Log in to see the real online ranking. Tap a player to challenge their best 30 seconds.</p>
       <div class="card online-card">
         <h3>🌐 Online account</h3>
-        <p>Create an account to use your username on the online leaderboard and save your progress across devices.</p>
+        <p>Create an account to join the online ranking. Your progress is saved to the account, so you keep it if you reinstall.</p>
         <button class="btn purple" id="onlineSignup">Sign up / Log in</button>
         <small class="online-status" id="onlineStatus">Not connected. Your current scores are saved only on this phone.</small>
       </div>
@@ -695,7 +695,7 @@ const fresh = () => ({ name:"Hero", level:1, xp:0, coins:0, beaten:0, totalReps:
   skin:"blue", bg:"valley", ownedSkins:["blue"], ownedBgs:["valley"], history:[], useCam:false, camIntro2:false, camMode:"front", soundOn:true, musicOn:true, musicVolume:85, sfxVolume:85, theme:"dark", allowKnees:false, camIntro3:false, playerHp:100, island:"green" });
 let S = fresh();
 try { const raw = localStorage.getItem(SAVE_KEY); if (raw) S = Object.assign(fresh(), JSON.parse(raw)); } catch(e) {}
-function save(){ try { localStorage.setItem(SAVE_KEY, JSON.stringify(S)); } catch(e) {} }
+function save(){ try { localStorage.setItem(SAVE_KEY, JSON.stringify(S)); } catch(e) {} try { cloudSaveSoon(); } catch(e) {} }
 // Migrate older saves: keep the currently equipped skin, but stop granting every
 // previously boss-unlocked skin for free now that skins use coins.
 if (S.skinShopVersion !== 2) {
@@ -1118,38 +1118,172 @@ function renderShop(){
 
 /* ---------- LEADERBOARD (local prototype) ---------- */
 function renderLeader(){
-  const rows = BOTS.map(b=>({ name:b.name, reps:b.reps, bot:true })).concat([{ name:S.name, reps:S.totalReps, me:true }]).sort((a,b)=>b.reps-a.reps);
-  $("lbList").innerHTML = rows.map((r,i)=>`<div class="lbrow ${r.me?"me":""}"><span class="rank">${i+1}</span>
-    <span class="nm">${esc(r.name)} ${r.bot?"<small>bot</small>":"<small>you</small>"}</span><span class="sc">${r.reps}</span></div>`).join("");
+  const local = () => BOTS.map(b=>({ name:b.name, reps:b.reps, bot:true })).concat([{ name:S.name, reps:S.totalReps, me:true }]).sort((a,b)=>b.reps-a.reps);
+  const draw = (rows,online) => { $("lbList").innerHTML = rows.map((r,i)=>`<div class="lbrow ${r.me?"me":""}" ${online&&!r.me?`data-p="${esc(r.name)}" style="cursor:pointer"`:""}><span class="rank">${i+1}</span>
+    <span class="nm">${esc(r.name)} ${online?`<small>lv ${r.level}</small>`:(r.bot?"<small>bot</small>":"<small>you</small>")}</span><span class="sc">${r.reps}</span></div>`).join("");
+    if (online) document.querySelectorAll("#lbList [data-p]").forEach(el=>el.onclick=()=>openPlayer(el.dataset.p)); };
+  draw(local(), false);
+  if (SERVER){ api("GET","leaderboard?limit=50").then(j=>{ if (!j.rows.length) return; const mine=(NET.name||"").toLowerCase(); draw(j.rows.map(r=>({...r,me:r.name.toLowerCase()===mine})), true); }).catch(()=>{}); }
   $("history").innerHTML = S.history.length ? S.history.slice(0,8).map(h=>`${new Date(h.d).toLocaleDateString()} · ${esc(h.type)} · <b style="color:var(--ink)">${h.reps}</b> push-ups`).join("<br>") : "No workouts yet.";
 }
 
 
-/* ---------- ONLINE ACCOUNT + PLAYER MATCHMAKING UI ---------- */
-/* Passwords are never saved in localStorage or inside the game file.
-   A real online service (Supabase project + database tables) must be connected
-   before accounts, cloud rankings, or live player matchmaking can work. */
+/* ---------- ONLINE: ACCOUNTS, CLOUD SAVE, LEADERBOARD, DUELS ---------- */
+const SERVER = "https://repquest-server.vercel.app"; // RepQuest online server
+const NET = { token:null, name:null };
+try { const n = JSON.parse(localStorage.getItem("repquest-net")||"null"); if (n && n.token) { NET.token=n.token; NET.name=n.name; } } catch(e) {}
+const netSleep = ms => new Promise(r=>setTimeout(r,ms));
+async function api(method, path, body){
+  if (!SERVER) throw Object.assign(new Error("The online server isn't connected yet."), {status:0});
+  let r; try { r = await fetch(SERVER+"/api/"+path, { method, headers:{ "Content-Type":"application/json", ...(NET.token?{Authorization:"Bearer "+NET.token}:{}) }, body: body?JSON.stringify(body):undefined }); }
+  catch(e){ throw Object.assign(new Error("No internet connection."), {status:0}); }
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok){ if (r.status===401 && NET.token && path!=="login") netLogout(true); throw Object.assign(new Error(j.error||"Something went wrong."), {status:r.status}); }
+  return j;
+}
+function netStore(){ try { if (NET.token) localStorage.setItem("repquest-net", JSON.stringify(NET)); else localStorage.removeItem("repquest-net"); } catch(e){} }
+function netLogout(silent){ NET.token=null; NET.name=null; netStore(); updateOnlineStatus(); if(!silent) closeModal(); }
+function updateOnlineStatus(){
+  if (!$("onlineStatus")) return;
+  $("onlineStatus").textContent = NET.token ? "Online as "+NET.name+". Your progress is saved to your account." : (SERVER ? "Not logged in. Your progress is saved only on this phone." : "Online server not connected yet.");
+  $("onlineSignup").textContent = NET.token ? "Log out" : "Sign up / Log in";
+  if ($("arenaStatus")) $("arenaStatus").textContent = NET.token ? "Matched against the closest level that is searching right now." : "Log in to play against other players.";
+}
+let csTimer;
+function cloudSaveSoon(){
+  if (!NET.token || !SERVER) return;
+  clearTimeout(csTimer);
+  csTimer = setTimeout(()=>api("PUT","save",{save:S}).catch(()=>{}), 4000);
+}
+async function syncAfterAuth(isNew){
+  if (!isNew){
+    const { save:cs } = await api("GET","save");
+    if (cs && (cs.totalReps||0) > (S.totalReps||0) || (cs && (cs.level||1) > (S.level||1))){
+      try { localStorage.setItem(SAVE_KEY, JSON.stringify(Object.assign(fresh(), cs))); } catch(e){}
+      location.reload(); return;
+    }
+  }
+  await api("PUT","save",{save:S});
+}
+function authModal(mode){
+  const reg = mode==="register";
+  modal(`<h3 style="color:var(--xp)">${reg?"Create account":"Log in"}</h3>
+    <p>${reg?"Pick a username and a password. No email needed. Your progress is saved to this account, so you can restore it after reinstalling.":"Log in to restore your progress and play online."}</p>
+    <label for="aName">Username</label><input id="aName" maxlength="16" autocomplete="username" placeholder="3-16 letters or numbers">
+    <label for="aPass">Password</label><input id="aPass" type="password" autocomplete="${reg?"new-password":"current-password"}" placeholder="At least 6 characters">
+    <p class="hint" id="aErr" style="color:#c0392b"></p>
+    <button class="btn purple" id="aGo">${reg?"Create account":"Log in"}</button>
+    <button class="btn" id="aSwap">${reg?"I already have an account":"Create a new account"}</button>
+    <button class="back" id="aClose">Close</button>
+    <p class="hint">Write your password down. There is no email, so it can't be reset.</p>`);
+  $("aClose").onclick=closeModal; $("aSwap").onclick=()=>authModal(reg?"login":"register");
+  $("aGo").onclick=async()=>{
+    $("aErr").textContent=""; $("aGo").disabled=true;
+    try {
+      const j = await api("POST", reg?"register":"login", { username:$("aName").value.trim(), password:$("aPass").value });
+      NET.token=j.token; NET.name=j.name; netStore(); updateOnlineStatus();
+      await syncAfterAuth(reg);
+      modal(`<h3 style="color:var(--xp)">Welcome, ${esc(j.name)}!</h3><p>${reg?"Your account is ready.":"You're logged in."} Your progress is now saved online.</p><button class="btn purple" id="aOk">Let's go</button>`);
+      $("aOk").onclick=()=>{ closeModal(); renderLeader(); };
+    } catch(e){ $("aErr").textContent=e.message; $("aGo").disabled=false; }
+  };
+}
 function openOnlineSignup(){
-  modal(`<h3 style="color:var(--xp)">Create account</h3>
-    <p>Sign up to use an online username. Use an email you can access.</p>
-    <label for="accountName">Username</label><input id="accountName" maxlength="16" autocomplete="username" placeholder="Choose a username">
-    <label for="accountEmail">Email</label><input id="accountEmail" type="email" autocomplete="email" placeholder="Your email address">
-    <label for="accountPassword">Password</label><input id="accountPassword" type="password" autocomplete="new-password" placeholder="Create a password">
-    <p class="hint">Your password must be handled by a secure online authentication service. RepQuest does not store it in this HTML file.</p>
-    <button class="btn purple" id="accountCreate">Create account</button>
-    <button class="btn" id="accountLogin">I already have an account</button>
-    <button class="back" id="accountClose">Close</button>
-    <p class="hint">Online sign-up is not active until the game's secure server is connected.</p>`);
-  $("accountClose").onclick=closeModal;
-  $("accountCreate").onclick=()=>{ modal(`<h3>Server setup needed</h3><p>The sign-up screen is ready, but RepQuest does not have a connected authentication server yet. I won't pretend an account was created or save your password on this phone.</p><button class="btn purple" id="accountBack">OK</button>`); $("accountBack").onclick=closeModal; };
-  $("accountLogin").onclick=()=>{ modal(`<h3 style="color:var(--xp)">Log in</h3><label for="loginEmail">Email</label><input id="loginEmail" type="email" autocomplete="email" placeholder="Your email"><label for="loginPassword">Password</label><input id="loginPassword" type="password" autocomplete="current-password" placeholder="Your password"><p class="hint">Login will work after the secure online server is connected.</p><button class="btn purple" id="loginInfo">Continue</button><button class="back" id="loginClose">Close</button>`); $("loginClose").onclick=closeModal; $("loginInfo").onclick=()=>{modal(`<h3>Server setup needed</h3><p>No online authentication server is connected yet, so login is not available. Your password has not been saved.</p><button class="btn purple" id="loginOk">OK</button>`);$("loginOk").onclick=closeModal;}; };
+  if (NET.token){ modal(`<h3>Log out?</h3><p>You are logged in as <b>${esc(NET.name)}</b>. Your progress stays saved on your account.</p><button class="btn" id="loStay">Stay logged in</button><button class="btn yellow" id="loGo">Log out</button>`); $("loStay").onclick=closeModal; $("loGo").onclick=()=>netLogout(); return; }
+  if (!SERVER){ modal(`<h3>Not connected yet</h3><p>The online server isn't switched on yet. Try again soon!</p><button class="btn purple" id="nsOk">OK</button>`); $("nsOk").onclick=closeModal; return; }
+  authModal("register");
 }
 $("onlineSignup").onclick=openOnlineSignup;
-$("playerBattleBtn").onclick=()=>{
-  $("arenaStatus").textContent="Closest-level matchmaking is planned, but real-time matching needs the online server and battle database connected first.";
-  modal(`<h3 style="color:var(--xp)">Player Battles</h3><p>Match rules: search your exact level first. If nobody is waiting, widen the search gradually and choose the smallest level difference available.</p><p class="hint">Real opponents cannot be found until the online matchmaking server is connected. No bot will be shown as a real player.</p><button class="btn purple" id="arenaOk">Got it</button>`);
-  $("arenaOk").onclick=closeModal;
-};
+
+/* --- duels: 30 seconds, most push-ups wins --- */
+function duelModal(oppName, oppSub){
+  modal(`<h3 id="dTitle" style="color:var(--xp)">VS ${esc(oppName)}</h3><p>${esc(oppSub||"")}</p>
+    <div class="rewards"><div>You <b id="dMe">0</b></div><div>${esc(oppName)} <b id="dOp">0</b></div></div>
+    <p id="dClock" style="font-family:var(--display);font-size:44px;margin:0">Get ready…</p>
+    <button class="btn play" id="dTap" style="font-size:30px;padding:24px" disabled>PUSH-UP DONE!</button>
+    <p class="hint">Do a full push-up, then tap. Speed is limited, so tapping fast won't help.</p>`);
+}
+function duelFinish(res, me, opp){
+  const coins = res==="win"?20:res==="draw"?10:5;
+  S.coins=(S.coins||0)+coins; S.totalReps=(S.totalReps||0)+me; save(); beep(res==="win"?"win":"coin");
+  modal(`<h3 style="color:${res==="win"?"var(--xp)":"var(--play)"}">${res==="win"?"YOU WIN!":res==="draw"?"DRAW":"YOU LOST"}</h3>
+    <div class="rewards"><div>You <b>${me}</b></div><div>Them <b>${opp}</b></div></div>
+    <div class="rewards"><div>+${coins} 🪙</div></div>
+    <button class="btn purple" id="dAgain">Play again</button><button class="btn" id="dDone">Done</button>`);
+  $("dDone").onclick=()=>{ closeModal(); renderLeader(); }; $("dAgain").onclick=()=>{ closeModal(); findOpponent(); };
+}
+async function runDuel(id){
+  let st = await api("GET","match/"+id);
+  const base = Date.now(), startAt = base+st.startIn, endAt = base+st.endIn, dur = st.durationMs;
+  duelModal(st.opponent.name, "Level "+st.opponent.level);
+  let me=0, opp=0, lastSend=0, lastTap=0, done=false;
+  $("dTap").onclick=()=>{
+    const t=Date.now(); if (t<startAt||t>endAt||t-lastTap<380) return; lastTap=t; me++; $("dMe").textContent=me; beep("hit");
+    if (t-lastSend>450){ lastSend=t; api("POST","match/"+id+"/rep",{reps:me}).catch(()=>{}); }
+  };
+  const clock = setInterval(()=>{
+    const t=Date.now(); const c=$("dClock"); if(!c||done) return;
+    if (t<startAt){ c.textContent=Math.ceil((startAt-t)/1000); $("dTap").disabled=true; }
+    else if (t<=endAt){ c.textContent=Math.ceil((endAt-t)/1000)+"s"; $("dTap").disabled=false; }
+    else { c.textContent="Time!"; $("dTap").disabled=true; }
+  },100);
+  while (!done){
+    await netSleep(1000);
+    if (!$("dClock")){ clearInterval(clock); return; }      // modal closed
+    try {
+      if (Date.now()>endAt) await api("POST","match/"+id+"/rep",{reps:me}).catch(()=>{});
+      st = await api("GET","match/"+id); opp=st.opp; if ($("dOp")) $("dOp").textContent=opp;
+      if (st.status==="done" && st.result){ done=true; clearInterval(clock); duelFinish(st.result, Math.max(me,st.me), st.opp); }
+    } catch(e){ /* keep trying */ }
+  }
+}
+async function findOpponent(){
+  if (!NET.token) return openOnlineSignup();
+  modal(`<h3 style="color:var(--xp)">Finding opponent…</h3><p id="mmTxt">Searching for level ${S.level}…</p><button class="btn" id="mmCancel">Cancel</button>`);
+  let stop=false; $("mmCancel").onclick=()=>{ stop=true; api("POST","match/leave").catch(()=>{}); closeModal(); };
+  try {
+    await api("PUT","save",{save:S}).catch(()=>{});            // make sure the server knows your level
+    let j = await api("POST","match/join");
+    while (!stop && j.status!=="matched"){
+      await netSleep(1200); if (stop) return;
+      j = await api("GET","match/status");
+      if ($("mmTxt")) $("mmTxt").textContent = "Searching levels "+(j.range?j.range[0]+"-"+j.range[1]:S.level)+" ("+(j.waited||0)+"s)";
+      if ((j.waited||0)>=90){ api("POST","match/leave").catch(()=>{}); modal(`<h3>Nobody found</h3><p>No other player is searching right now. Try again in a bit, or challenge a player from the leaderboard!</p><button class="btn purple" id="mmOk">OK</button>`); $("mmOk").onclick=closeModal; return; }
+    }
+    if (!stop) await runDuel(j.matchId);
+  } catch(e){ modal(`<h3>Couldn't connect</h3><p>${esc(e.message)}</p><button class="btn purple" id="mmOk">OK</button>`); $("mmOk").onclick=closeModal; }
+}
+$("playerBattleBtn").onclick=findOpponent;
+
+/* --- challenge a player's best 30-second score --- */
+async function openPlayer(name){
+  try {
+    const p = await api("GET","player/"+encodeURIComponent(name));
+    modal(`<h3 style="color:var(--xp)">${esc(p.name)}</h3><p>Level ${p.level} · ${p.reps} push-ups<br>Duels: ${p.wins} wins, ${p.losses} losses</p>
+      <p>Best 30 seconds: <b>${p.best30}</b></p>
+      ${NET.token&&p.name.toLowerCase()!==String(NET.name).toLowerCase()?`<button class="btn play" id="chGo">Challenge their best</button>`:""}
+      <button class="btn" id="chClose">Close</button>`);
+    $("chClose").onclick=closeModal; if ($("chGo")) $("chGo").onclick=()=>runGhost(p);
+  } catch(e){ modal(`<h3>Oops</h3><p>${esc(e.message)}</p><button class="btn purple" id="chClose">OK</button>`); $("chClose").onclick=closeModal; }
+}
+async function runGhost(p){
+  try { await api("POST","solo/start"); } catch(e){ return modal(`<h3>Oops</h3><p>${esc(e.message)}</p><button class="btn purple" id="chClose">OK</button>`), ($("chClose").onclick=closeModal); }
+  duelModal(p.name, "Beat their best 30 seconds: "+p.best30);
+  const startAt=Date.now()+4000, endAt=startAt+30000; let me=0, lastTap=0, done=false;
+  $("dTap").onclick=()=>{ const t=Date.now(); if (t<startAt||t>endAt||t-lastTap<380) return; lastTap=t; me++; $("dMe").textContent=me; beep("hit"); };
+  while (!done){
+    await netSleep(150); if (!$("dClock")) return;
+    const t=Date.now(), el=Math.min(30000,Math.max(0,t-startAt));
+    $("dOp").textContent=Math.floor(p.best30*el/30000);
+    if (t<startAt){ $("dClock").textContent=Math.ceil((startAt-t)/1000); $("dTap").disabled=true; }
+    else if (t<=endAt){ $("dClock").textContent=Math.ceil((endAt-t)/1000)+"s"; $("dTap").disabled=false; }
+    else done=true;
+  }
+  $("dTap").disabled=true; await netSleep(500);
+  let mine=me; try { const r=await api("POST","solo/finish",{reps:me}); mine=r.reps; } catch(e){}
+  duelFinish(mine>p.best30?"win":mine===p.best30?"draw":"loss", mine, p.best30);
+}
+updateOnlineStatus();
 function updateArenaPreview(){
   if($("arenaYourLevel")) $("arenaYourLevel").textContent="Your level: "+S.level;
   if($("arenaYourSkin")) $("arenaYourSkin").textContent="Skin: "+((SKINS.find(x=>x.id===S.skin)||SKINS[0]).name);
@@ -1395,7 +1529,7 @@ async function startCamera(){
     stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"user", width:{ideal:640}, height:{ideal:480} }, audio:false });
   } catch(e){
     return camFail(e && e.name === "NotAllowedError"
-      ? "Camera is blocked. Inside the Claude app the game can't use the camera, so open RepQuest in Chrome. In Chrome, allow camera access for this page."
+      ? "Camera is blocked. Allow camera access for RepQuest (Android: Settings, Apps, RepQuest, Permissions, Camera), or open the game in Chrome and allow it there."
       : "Couldn't open the camera. Close other apps that use it and try again.");
   }
   if (!camOn){ stopStream(); return; }
