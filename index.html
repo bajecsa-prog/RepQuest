@@ -1135,8 +1135,14 @@ try { const n = JSON.parse(localStorage.getItem("repquest-net")||"null"); if (n 
 const netSleep = ms => new Promise(r=>setTimeout(r,ms));
 async function api(method, path, body){
   if (!SERVER) throw Object.assign(new Error("The online server isn't connected yet."), {status:0});
-  let r; try { r = await fetch(SERVER+"/api/"+path, { method, headers:{ "Content-Type":"application/json", ...(NET.token?{Authorization:"Bearer "+NET.token}:{}) }, body: body?JSON.stringify(body):undefined }); }
-  catch(e){ throw Object.assign(new Error("No internet connection."), {status:0}); }
+  const go = () => fetch(SERVER+"/api/"+path, { method, headers:{ "Content-Type":"application/json", ...(NET.token?{Authorization:"Bearer "+NET.token}:{}) }, body: body?JSON.stringify(body):undefined });
+  let r; try { try { r = await go(); } catch(e1){ await netSleep(1500); r = await go(); } }
+  catch(e){
+    let why = "";
+    try { const h = await fetch(SERVER+"/api/health", { cache:"no-store" }); why = h.ok ? " [code A: server is up but the request was blocked]" : " [code B: server answered "+h.status+"]"; }
+    catch(e2){ why = " [code C: can't reach the server at all"+(navigator.onLine===false?", phone is offline":"")+"]"; }
+    throw Object.assign(new Error((navigator.onLine===false ? "No internet connection." : "Can't reach the RepQuest server.")+why), {status:0});
+  }
   const j = await r.json().catch(()=>({}));
   if (!r.ok){ if (r.status===401 && NET.token && path!=="login") netLogout(true); throw Object.assign(new Error(j.error||"Something went wrong."), {status:r.status}); }
   return j;
